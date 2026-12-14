@@ -1,0 +1,469 @@
+diff -ruN -x gpui-kit.d.ts -x jsconfig.json a/better-changes/mods/better-changes/git/repository.js b/better-changes/mods/better-changes/git/repository.js
+--- a/better-changes/mods/better-changes/git/repository.js
++++ b/better-changes/mods/better-changes/git/repository.js
+@@ -51,7 +51,7 @@
+         this.source ??
+         activeLocation()
+       );
+-    return this.source ?? activeLocation();
++    return this.source ?? this.sessionLocation() ?? activeLocation();
+   },
+ 
+   // Both folder and machine: the same path on two machines is two repositories.
+diff -ruN -x gpui-kit.d.ts -x jsconfig.json a/better-changes/mods/better-changes/git/session.js b/better-changes/mods/better-changes/git/session.js
+--- a/better-changes/mods/better-changes/git/session.js
++++ b/better-changes/mods/better-changes/git/session.js
+@@ -0,0 +1,111 @@
++import { spaces, panes, exec, hc, appHome } from "herdr";
++
++const SESSION_POLL_MS = 5000;
++const HELPER_TIMEOUT_MS = 30000;
++const MAX_CHOICES = 50;
++
++export function activeTerminal() {
++  const space = spaces().find((s) => s.active);
++  if (!space || space.machine) return null;
++  const tab = space.tabs?.find((t) => t.active)?.id;
++  const candidates = panes().filter((p) => p.tab === tab && p.cwd && p.terminal);
++  return (candidates.find((p) => p.focused) ?? candidates[0])?.terminal ?? null;
++}
++
++function withDefault(found) {
++  const repos = found.repos;
++  const home = repos.find((r) => r.home);
++  const edited = repos.filter((r) => r.edited);
++  const latest = edited.reduce((best, r) => (!best || r.last > best.last ? r : best), null);
++  return { ...found, fallback: home ? null : (latest?.root ?? null) };
++}
++
++function choiceKey(session) {
++  return session?.session ? `${session.terminal}:${session.session}` : null;
++}
++
++export const sessionMethods = {
++  initSessionRepos() {
++    this.sessions = new Map();
++    this.sessionLoading = false;
++    try {
++      this.repoChoice = JSON.parse(localStorage.getItem("repo-choice") ?? "{}") ?? {};
++    } catch {
++      this.repoChoice = {};
++    }
++  },
++
++  currentSession() {
++    const terminal = activeTerminal();
++    return terminal ? (this.sessions?.get(terminal) ?? null) : null;
++  },
++
++  sessionLocation() {
++    if (this.mode !== "sidebar" || !this.sessions) return null;
++    const session = this.currentSession();
++    if (!session?.repos.length) return null;
++    const root = this.repoChoice[choiceKey(session)] ?? session.fallback;
++    if (!root || !session.repos.some((r) => r.root === root)) return null;
++    return { cwd: root, on: null };
++  },
++
++  chooseRepo(repo, cx) {
++    const key = choiceKey(this.currentSession());
++    if (!key) return;
++    if (repo.home) delete this.repoChoice[key];
++    else this.repoChoice[key] = repo.root;
++    const keys = Object.keys(this.repoChoice);
++    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_CHOICES))) delete this.repoChoice[old];
++    localStorage.setItem("repo-choice", JSON.stringify(this.repoChoice));
++    this.refresh(cx);
++    cx.notify();
++  },
++
++  pollSessionRepos(cx) {
++    if (this.mode !== "sidebar" || this.source || this.sessionLoading || !this.sessions) return;
++    const terminal = activeTerminal();
++    if (!terminal) return;
++    const known = this.sessions.get(terminal);
++    if (known && Date.now() - known.readAt < SESSION_POLL_MS) return;
++    this.sessionLoading = true;
++    cx.spawn(async (cx) => {
++      let found = { terminal, session: null, repos: [] };
++      try {
++        found = await this.readSessionRepos(terminal);
++      } catch (error) {
++        console.warn(`better-changes session repositories: ${error?.message ?? error}`);
++      } finally {
++        this.sessionLoading = false;
++      }
++      const next = { ...withDefault(found), readAt: Date.now() };
++      const before = this.sessions.get(terminal);
++      this.sessions.set(terminal, next);
++      const live = new Set(panes().map((p) => p.terminal).filter(Boolean));
++      for (const old of [...this.sessions.keys()]) if (!live.has(old)) this.sessions.delete(old);
++      const changed = !before || JSON.stringify({ ...before, readAt: 0 }) !== JSON.stringify({ ...next, readAt: 0 });
++      if (!changed) return;
++      if (this.contextKey() !== this.context) this.refresh(cx);
++      cx.notify();
++    });
++  },
++
++  async readSessionRepos(terminal) {
++    const none = { terminal, session: null, repos: [] };
++    const got = await hc(["get", terminal, "--json"]);
++    if (got.code !== 0) return none;
++    const pid = JSON.parse(got.stdout)?.foreground?.pid;
++    if (!Number.isInteger(pid)) return none;
++    const home = appHome();
++    const result = await exec(
++      "python3",
++      ["-I", `${home}/mods/better-changes/git/session_repos.py`, String(pid), `${home}/data/better-changes`],
++      { timeout: HELPER_TIMEOUT_MS },
++    );
++    if (result.code !== 0) throw Error((result.stderr || "session_repos.py failed").trim());
++    const parsed = JSON.parse(result.stdout);
++    const repos = Array.isArray(parsed?.repos)
++      ? parsed.repos.filter((r) => typeof r?.root === "string")
++      : [];
++    return { terminal, session: typeof parsed?.session === "string" ? parsed.session : null, repos };
++  },
++};
+diff -ruN -x gpui-kit.d.ts -x jsconfig.json a/better-changes/mods/better-changes/git/session_repos.py b/better-changes/mods/better-changes/git/session_repos.py
+--- a/better-changes/mods/better-changes/git/session_repos.py
++++ b/better-changes/mods/better-changes/git/session_repos.py
+@@ -0,0 +1,227 @@
++#!/usr/bin/env python3
++import glob
++import json
++import os
++import re
++import subprocess
++import sys
++import tempfile
++
++CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
++EDIT_TOOLS = {"Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
++SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
++CACHE_VERSION = 1
++MAX_REPOS = 30
++MAX_TRANSCRIPTS = 200
++GIT_TIMEOUT_S = 10
++
++
++def read_json(path):
++    try:
++        with open(path, encoding="utf-8") as f:
++            return json.load(f)
++    except (OSError, ValueError):
++        return None
++
++
++def transcript_of(cwd, sid):
++    enc = "".join("-" if ch in "/\\.:" else ch for ch in cwd or "")
++    path = os.path.join(CLAUDE, "projects", enc, sid + ".jsonl")
++    if os.path.exists(path):
++        return path
++    hits = glob.glob(os.path.join(CLAUDE, "projects", "*", sid + ".jsonl"))
++    return hits[0] if hits else None
++
++
++def edited_paths(entry):
++    if entry.get("type") != "assistant":
++        return
++    message = entry.get("message")
++    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
++        return
++    for block in message["content"]:
++        if not isinstance(block, dict) or block.get("type") != "tool_use":
++            continue
++        key = EDIT_TOOLS.get(block.get("name"))
++        given = block.get("input")
++        path = given.get(key) if key and isinstance(given, dict) else None
++        if not isinstance(path, str) or not path:
++            continue
++        if not os.path.isabs(path):
++            base = entry.get("cwd")
++            if not isinstance(base, str) or not os.path.isabs(base):
++                continue
++            path = os.path.join(base, path)
++        yield os.path.normpath(path)
++
++
++def scan(path, state):
++    try:
++        size = os.path.getsize(path)
++    except OSError:
++        return
++    if size < state.get("off", 0):
++        state.clear()
++    state.setdefault("off", 0)
++    folders = state.setdefault("folders", {})
++    with open(path, "rb") as f:
++        f.seek(state["off"])
++        for raw in f:
++            if not raw.endswith(b"\n"):
++                break
++            state["off"] += len(raw)
++            if b'"tool_use"' not in raw:
++                continue
++            try:
++                entry = json.loads(raw)
++            except ValueError:
++                continue
++            if not isinstance(entry, dict):
++                continue
++            stamp = entry.get("timestamp") if isinstance(entry.get("timestamp"), str) else ""
++            for edited in edited_paths(entry):
++                folder = os.path.dirname(edited)
++                seen = folders.get(folder)
++                folders[folder] = [min(seen[0], stamp) if seen else stamp, max(seen[1], stamp) if seen else stamp]
++
++
++def repo_root(folder, memo):
++    if folder in memo:
++        return memo[folder]
++    current = folder
++    while not os.path.isdir(current):
++        parent = os.path.dirname(current)
++        if parent == current:
++            memo[folder] = None
++            return None
++        current = parent
++    root = None
++    probe = current
++    while True:
++        if os.path.exists(os.path.join(probe, ".git")):
++            root = probe
++            break
++        parent = os.path.dirname(probe)
++        if parent == probe:
++            break
++        probe = parent
++    memo[folder] = root
++    return root
++
++
++def change_count(root):
++    try:
++        result = subprocess.run(
++            [
++                "git",
++                "--no-optional-locks",
++                "-c",
++                "core.fsmonitor=false",
++                "status",
++                "--porcelain=v1",
++                "-z",
++                "--no-renames",
++                "--untracked-files=all",
++            ],
++            cwd=root,
++            capture_output=True,
++            timeout=GIT_TIMEOUT_S,
++        )
++    except (OSError, subprocess.SubprocessError):
++        return None
++    return result.stdout.count(b"\0") if result.returncode == 0 else None
++
++
++def save(cache_path, cache):
++    folder = os.path.dirname(cache_path)
++    os.makedirs(folder, mode=0o700, exist_ok=True)
++    fd, tmp = tempfile.mkstemp(prefix=".session-repos.", dir=folder)
++    try:
++        with os.fdopen(fd, "w", encoding="utf-8") as f:
++            json.dump(cache, f)
++        os.replace(tmp, cache_path)
++    except OSError:
++        try:
++            os.unlink(tmp)
++        except OSError:
++            pass
++
++
++def load_cache(cache_path):
++    cache = read_json(cache_path)
++    if not isinstance(cache, dict) or cache.get("v") != CACHE_VERSION or not isinstance(cache.get("transcripts"), dict):
++        cache = {"v": CACHE_VERSION, "transcripts": {}}
++    transcripts = cache["transcripts"]
++    for path in [p for p in transcripts if not os.path.exists(p)]:
++        del transcripts[path]
++    if len(transcripts) > MAX_TRANSCRIPTS:
++        by_age = sorted(transcripts, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
++        for path in by_age[: len(transcripts) - MAX_TRANSCRIPTS]:
++            del transcripts[path]
++    return cache
++
++
++def session_repos(pid, cache_dir):
++    empty = {"session": None, "cwd": None, "repos": []}
++    session = read_json(os.path.join(CLAUDE, "sessions", f"{pid}.json"))
++    if not isinstance(session, dict):
++        return empty
++    sid, cwd = session.get("sessionId"), session.get("cwd")
++    if not isinstance(sid, str) or not SESSION_ID.match(sid):
++        return empty
++    cwd = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
++
++    cache_path = os.path.join(cache_dir, "session-repos.json")
++    cache = load_cache(cache_path)
++    transcripts = cache["transcripts"]
++
++    main = transcript_of(cwd, sid)
++    paths = []
++    if main:
++        paths = [main] + sorted(glob.glob(os.path.join(main[: -len(".jsonl")], "subagents", "*.jsonl")))
++    for path in paths:
++        state = transcripts.get(path)
++        if not isinstance(state, dict):
++            state = transcripts[path] = {}
++        scan(path, state)
++    save(cache_path, cache)
++
++    memo = {}
++    order = {}
++    for path in paths:
++        for folder, (first, last) in transcripts[path].get("folders", {}).items():
++            root = repo_root(folder, memo)
++            if not root:
++                continue
++            known = order.get(root)
++            order[root] = [min(known[0], first), max(known[1], last)] if known else [first, last]
++
++    roots = sorted(order, key=lambda r: order[r][0])
++    home_root = repo_root(cwd, memo) if cwd else None
++    if home_root:
++        roots = [home_root] + [r for r in roots if r != home_root]
++    repos = []
++    for root in roots[:MAX_REPOS]:
++        first, last = order.get(root, ["", ""])
++        repos.append(
++            {
++                "root": root,
++                "changes": change_count(root),
++                "edited": root in order,
++                "last": last,
++                "home": root == home_root,
++            }
++        )
++    return {"session": sid, "cwd": cwd, "repos": repos}
++
++
++def main(argv):
++    if len(argv) != 3 or not argv[1].isdigit():
++        print("usage: session_repos.py <pid> <cache dir>", file=sys.stderr)
++        return 2
++    print(json.dumps(session_repos(int(argv[1]), argv[2])))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff -ruN -x gpui-kit.d.ts -x jsconfig.json a/better-changes/mods/better-changes/main.js b/better-changes/mods/better-changes/main.js
+--- a/better-changes/mods/better-changes/main.js
++++ b/better-changes/mods/better-changes/main.js
+@@ -14,6 +14,7 @@
+ import { followFileIcons } from "./file-icons.js";
+ import { panelCommands } from "./panel.js";
+ import { gitMethods } from "./git/repository.js";
++import { sessionMethods } from "./git/session.js";
+ import { sidebarMethods } from "./views/sidebar.js";
+ import { diffMethods } from "./views/diff.js";
+ import { paneHeaderMethods } from "./views/pane-header.js";
+@@ -69,7 +70,10 @@
+     this.splitOffset = 0;
+     this.diffToken = 0;
+     this.resetCommits();
+-    if (this.mode === "sidebar") this.initCommitBox(cx);
++    if (this.mode === "sidebar") {
++      this.initCommitBox(cx);
++      this.initSessionRepos();
++    }
+ 
+     cx.timer.every(CONTEXT_POLL_MS, (cx) => this.follow(cx));
+     this.applySettings(cx);
+@@ -169,6 +173,7 @@
+       localStorage.setItem("diff-layout", style);
+       cx.notify();
+     }
++    if (this.mode === "sidebar") this.pollSessionRepos(cx);
+     if (this.contextKey() !== this.context) this.refresh(cx);
+     if (this.mode === "diff") {
+       this.syncSelection(cx);
+@@ -190,6 +195,13 @@
+   }
+ }
+ 
+-Object.assign(BetterChanges.prototype, gitMethods, sidebarMethods, diffMethods, paneHeaderMethods);
++Object.assign(
++  BetterChanges.prototype,
++  gitMethods,
++  sessionMethods,
++  sidebarMethods,
++  diffMethods,
++  paneHeaderMethods,
++);
+ 
+ export default BetterChanges;
+diff -ruN -x gpui-kit.d.ts -x jsconfig.json a/better-changes/mods/better-changes/views/sidebar.js b/better-changes/mods/better-changes/views/sidebar.js
+--- a/better-changes/mods/better-changes/views/sidebar.js
++++ b/better-changes/mods/better-changes/views/sidebar.js
+@@ -37,6 +37,14 @@
+   { id: "split", label: "Side by side", icon: "diff-split" },
+ ];
+ 
++function repoLabels(roots) {
++  const parts = roots.map((root) => root.split("/").filter(Boolean));
++  const base = parts.map((p) => p.at(-1) ?? "/");
++  return parts.map((p, i) =>
++    base.filter((b) => b === base[i]).length > 1 ? p.slice(-2).join("/") : base[i],
++  );
++}
++
+ export const sidebarMethods = {
+   // ── Preferences ───────────────────────────────────────────────────────────
+ 
+@@ -72,8 +80,10 @@
+     if (this.mode === "panel-key") return div();
+     if (this.mode === "pane-header") return this.renderPaneHeader();
+     if (this.mode === "diff") return this.renderDiff();
++    const repoBar = this.renderRepoBar();
+     return Panel({ id: "better-changes" })
+       .child(this.renderHeader())
++      .when(Boolean(repoBar), (el) => el.child(repoBar))
+       .child(
+         this.tab === "commit"
+           ? this.selectedCommit
+@@ -125,6 +135,35 @@
+       .child(this.renderMore());
+   },
+ 
++  renderRepoBar() {
++    const session = this.currentSession();
++    const repos = session?.repos ?? [];
++    if (!repos.length || (repos.length === 1 && repos[0].home)) return null;
++    const names = repoLabels(repos.map((r) => r.root));
++    const t = theme();
++    return h_flex()
++      .id("session-repos")
++      .flex_none()
++      .flex_wrap()
++      .gap(4)
++      .px(8)
++      .py(6)
++      .border_b(1)
++      .border_color(t.border)
++      .role("tab_list")
++      .children(
++        repos.map((repo, i) =>
++          HeaderTab({
++            id: `session-repo-${i}`,
++            label: names[i],
++            count: repo.changes || null,
++            active: repo.root === this.root,
++            onClick: (cx) => this.chooseRepo(repo, cx),
++          }),
++        ),
++      );
++  },
++
+   refreshAll(cx) {
+     this.refresh(cx);
+     if (this.tab === "commit") this.loadCommits(cx);
